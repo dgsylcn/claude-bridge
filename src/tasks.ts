@@ -23,6 +23,7 @@ export type TaskInfo = {
   status: TaskStatus;
   reason?: string;
   turns: number;
+  /** Session cumulative estimate reported by Claude Code; includes earlier turns of a resumed session. */
   costUsd: number;
   elapsedMs: number;
   lastAction?: string;
@@ -40,11 +41,15 @@ const MAX_PROMPT_BYTES = 32768;
 const MAX_TOOL_RESULT_CHARS = 4000;
 const MAX_ASSISTANT_CHARS = 8000;
 const MAX_ACTION_INPUT_CHARS = 120;
+const MAX_TRANSCRIPT_INPUT_CHARS = 4000;
+const TRUNCATED_SUFFIX = '…[truncated]';
+const REUSED_ID_REASON = 'tool-use id reused with different input';
 const MAX_SUMMARY_INPUT_CHARS = 600;
 const MAX_TIMER_MS = 2 ** 31 - 1; // larger setTimeout delays fire immediately
 const HOOK_TIMEOUT_S = Math.ceil(ASK_TIMEOUT_MS / 1000) + 30;
 
 type Verdict = { allow: boolean; reason: string };
+type CachedVerdict = { tool: string; inputJson: string; verdict: Promise<Verdict> };
 type Outcome = { status: TaskStatus; reason?: string };
 
 type Task = {
@@ -64,7 +69,7 @@ type Task = {
   timer?: ReturnType<typeof setTimeout>;
   lockPath: string;
   lockContent: string;
-  verdicts: Map<string, Promise<Verdict>>;
+  verdicts: Map<string, CachedVerdict>;
   /** Approval dialogs currently open; status is 'blocked' while > 0. */
   pendingAsks: number;
   /** Final status reported by a result message; applied once the run has ended and the lock is released. */
@@ -86,6 +91,12 @@ function safeJson(v: unknown): string {
   } catch {
     return String(v);
   }
+}
+
+/** Input as stored in the transcript: the original value, or its JSON cut to MAX_TRANSCRIPT_INPUT_CHARS. */
+function transcriptInput(input: unknown): unknown {
+  const json = safeJson(input);
+  return json.length <= MAX_TRANSCRIPT_INPUT_CHARS ? input : json.slice(0, MAX_TRANSCRIPT_INPUT_CHARS) + TRUNCATED_SUFFIX;
 }
 
 function cap(s: string, max: number): string {
@@ -302,29 +313,41 @@ export class TaskRegistry {
     };
   }
 
-  /** Shared gate for the PreToolUse hook and canUseTool. One verdict per tool-use id, so a call is asked and logged once. */
+  /**
+   * Shared gate for the PreToolUse hook and canUseTool. One verdict per tool-use id, so a call is asked and
+   * logged once; a reused id with a different tool or input is denied (and recorded) instead of reusing the verdict.
+   */
   private gate(task: Task, tool: string, input: unknown, toolUseId: string | undefined): Promise<Verdict> {
-    if (toolUseId !== undefined) {
-      const cached = task.verdicts.get(toolUseId);
-      if (cached) return cached;
+    if (toolUseId === undefined) return this.evaluate(task, tool, input, () => this.decideFor(task, tool, input));
+    const inputJson = safeJson(input);
+    const cached = task.verdicts.get(toolUseId);
+    if (cached) {
+      if (cached.tool === tool && cached.inputJson === inputJson) return cached.verdict;
+      return this.evaluate(task, tool, input, async () => ({ allow: false, reason: REUSED_ID_REASON }));
     }
-    const p = this.evaluate(task, tool, input);
-    if (toolUseId !== undefined) task.verdicts.set(toolUseId, p);
-    return p;
+    const verdict = this.evaluate(task, tool, input, () => this.decideFor(task, tool, input));
+    task.verdicts.set(toolUseId, { tool, inputJson, verdict });
+    return verdict;
   }
 
   /** Decide, record and audit one tool call. Never rejects; any failure is a deny. */
-  private async evaluate(task: Task, tool: string, input: unknown): Promise<Verdict> {
+  private async evaluate(task: Task, tool: string, input: unknown, decideFn: () => Promise<Verdict>): Promise<Verdict> {
     let v: Verdict;
     try {
-      v = await this.decideFor(task, tool, input);
+      v = await decideFn();
       this.audit.write({ kind: 'tool', taskId: task.taskId, tool, input, decision: v.allow ? 'allow' : 'deny', reason: v.reason });
     } catch (e) {
       v = { allow: false, reason: `gate error: ${errMsg(e)}` };
       this.safeAudit({ kind: 'tool', taskId: task.taskId, tool, input, decision: 'deny', reason: v.reason });
     }
     try {
-      task.transcript.push({ type: 'tool_call', tool, input, decision: v.allow ? 'allow' : 'deny', reason: v.reason });
+      task.transcript.push({
+        type: 'tool_call',
+        tool,
+        input: transcriptInput(input),
+        decision: v.allow ? 'allow' : 'deny',
+        reason: v.reason,
+      });
       task.lastAction = `${tool}: ${safeJson(input).slice(0, MAX_ACTION_INPUT_CHARS)}`;
     } catch (e) {
       console.error(`claude-bridge: transcript update failed: ${errMsg(e)}`);
@@ -399,14 +422,20 @@ export class TaskRegistry {
       } else {
         task.outcome = { status: 'failed', reason: String(msg.subtype ?? 'unknown error') };
       }
-      if (task.costUsd > this.cfg.limits.maxCostUsd) this.halt(task, 'cost limit');
+      // No bridge-side cost check: total_cost_usd is session-cumulative on a resumed session.
+      // The budget is enforced by the SDK's maxBudgetUsd, which counts only this query's spend.
     }
   }
 
   // ---------- locks ----------
 
   private acquireLock(session: string, taskId: string, startedAt: number): { lockPath: string; lockContent: string } {
-    fs.mkdirSync(this.lockDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.mkdirSync(this.lockDir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(this.lockDir, 0o700);
+    } catch (e) {
+      throw new BridgeError(`cannot prepare lock dir ${this.lockDir}: ${errMsg(e)}`);
+    }
     const lockPath = path.join(this.lockDir, `${session}.lock`);
     const lockContent = JSON.stringify({ pid: process.pid, startedAt, taskId });
 

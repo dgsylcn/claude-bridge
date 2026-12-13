@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { AuditLog } from '../src/audit.js';
 import type { BridgeConfig } from '../src/config.js';
-import { BridgeError, TaskRegistry, type QueryFn } from '../src/tasks.js';
+import { BridgeError, TaskRegistry, type QueryFn, type TranscriptEntry } from '../src/tasks.js';
 
 const SESSION_ID = '11111111-2222-4333-8444-555555555555';
 
@@ -169,7 +169,7 @@ describe('TaskRegistry.start validation', () => {
     expect(fs.existsSync(lockPath())).toBe(false);
   });
 
-  it('prompt over 32768 bytes throws', () => {
+  it('prompt over 32768 bytes throws', async () => {
     const { reg } = registry(async function* () {
       yield success(0);
     });
@@ -177,6 +177,7 @@ describe('TaskRegistry.start validation', () => {
     expect(fs.existsSync(lockPath())).toBe(false);
     const id = reg.start('web', 'a'.repeat(32768));
     expect(typeof id).toBe('string');
+    await settled(reg, id);
   });
 
   it('listSessions returns names and cwds', () => {
@@ -203,6 +204,17 @@ describe('locks', () => {
     expect((fs.statSync(lockDir).mode & 0o777).toString(8)).toBe('700');
     expect(() => reg.start('web', 'second')).toThrow(/session busy/);
     reg.stop(id);
+    await settled(reg, id);
+  });
+
+  it('a pre-existing 0755 lockDir is tightened to 0700', async () => {
+    fs.mkdirSync(lockDir, { mode: 0o755 });
+    fs.chmodSync(lockDir, 0o755);
+    const { reg } = registry(async function* () {
+      yield success(0);
+    });
+    const id = reg.start('web', 'go');
+    expect((fs.statSync(lockDir).mode & 0o777).toString(8)).toBe('700');
     await settled(reg, id);
   });
 
@@ -335,7 +347,7 @@ describe('running tasks', () => {
     });
     const id = reg.start('web', 'go');
     await settled(reg, id);
-    expect(reg.status(id)).toMatchObject({ status: 'stopped', reason: expect.stringMatching(/cost/) });
+    expect(reg.status(id)).toMatchObject({ status: 'stopped', reason: 'cost limit', costUsd: 2.1 });
   });
 
   it('other error result ⇒ failed', async () => {
@@ -347,13 +359,15 @@ describe('running tasks', () => {
     expect(reg.status(id).status).toBe('failed');
   });
 
-  it('cost over maxCostUsd on a result ⇒ stopped', async () => {
+  it('success with session-cumulative cost above maxCostUsd ⇒ done (budget is enforced by the SDK only)', async () => {
     const { reg } = registry(async function* () {
-      yield success(2.5);
+      yield success(50);
     });
     const id = reg.start('web', 'go');
     await settled(reg, id);
-    expect(reg.status(id)).toMatchObject({ status: 'stopped', reason: expect.stringMatching(/cost/), costUsd: 2.5 });
+    const info = reg.status(id);
+    expect(info).toMatchObject({ status: 'done', costUsd: 50 });
+    expect(info.reason).toBeUndefined();
   });
 
   it('thrown error from the loop ⇒ failed with message', async () => {
@@ -528,6 +542,65 @@ describe('gate', () => {
     expect(reg.transcript(id).entries.filter((e) => e.type === 'tool_call')).toHaveLength(1);
   });
 
+  it('same tool-use id with a different input is denied and recorded', async () => {
+    const results: unknown[] = [];
+    const { reg } = registry(async function* (o) {
+      results.push(await callHook(o, 'Bash', { command: 'npm test' }, 'dup'));
+      results.push(await callCanUse(o, 'Bash', { command: 'rm -rf /' }, 'dup'));
+      results.push(await callCanUse(o, 'Write', { command: 'npm test' }, 'dup'));
+      results.push(await callCanUse(o, 'Bash', { command: 'npm test' }, 'dup'));
+      yield success(0);
+    });
+    const id = reg.start('web', 'go');
+    await settled(reg, id);
+    expect(results[0]).toMatchObject({ hookSpecificOutput: { permissionDecision: 'allow' } });
+    expect(results[1]).toEqual({ behavior: 'deny', message: 'tool-use id reused with different input' });
+    expect(results[2]).toEqual({ behavior: 'deny', message: 'tool-use id reused with different input' });
+    expect(results[3]).toMatchObject({ behavior: 'allow' });
+    const tools = auditEvents().filter((e) => e.kind === 'tool');
+    expect(tools.map((e) => [e.tool, e.decision, e.reason])).toEqual([
+      ['Bash', 'allow', 'allowed by policy'],
+      ['Bash', 'deny', 'tool-use id reused with different input'],
+      ['Write', 'deny', 'tool-use id reused with different input'],
+    ]);
+    const calls = reg.transcript(id).entries.filter((e) => e.type === 'tool_call');
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toMatchObject({ tool: 'Bash', decision: 'deny', reason: 'tool-use id reused with different input' });
+  });
+
+  it('transcript tool_call input is capped at 4000 chars of JSON', async () => {
+    const big = { file_path: path.join(cwd, 'big.txt'), content: 'x'.repeat(10 * 1024) };
+    const small = { file_path: path.join(cwd, 'small.txt'), content: 'y' };
+    const { reg } = registry(async function* (o) {
+      await callHook(o, 'Write', big, 'tu1');
+      await callHook(o, 'Write', small, 'tu2');
+      yield success(0);
+    });
+    const id = reg.start('web', 'go');
+    await settled(reg, id);
+    const [first, second] = reg.transcript(id).entries as Extract<TranscriptEntry, { type: 'tool_call' }>[];
+    expect(first!.input).toBe(JSON.stringify(big).slice(0, 4000) + '…[truncated]');
+    expect(second!.input).toEqual(small);
+  });
+
+  it('hook input with no tool_name is denied', async () => {
+    const results: unknown[] = [];
+    const { reg } = registry(async function* (o) {
+      const cb = o.hooks!.PreToolUse![0]!.hooks[0]!;
+      results.push(
+        await cb(
+          { hook_event_name: 'PreToolUse', tool_input: {}, tool_use_id: 'tu1', session_id: SESSION_ID } as never,
+          'tu1',
+          { signal: signal() },
+        ),
+      );
+      yield success(0);
+    });
+    const id = reg.start('web', 'go');
+    await settled(reg, id);
+    expect(results[0]).toMatchObject({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' } });
+  });
+
   it('audit write failure inside the gate ⇒ deny (fail closed)', async () => {
     const audit = new AuditLog(stateDir);
     const orig = audit.write.bind(audit);
@@ -575,6 +648,28 @@ describe('stopping', () => {
     expect(reg.status(id)).toMatchObject({ status: 'stopped', reason: 'stopped by caller' });
     const end = auditEvents().find((e) => e.kind === 'task_end');
     expect(end).toMatchObject({ status: 'stopped', reason: 'stopped by caller' });
+  });
+
+  it('stop() while ask is pending ⇒ call denied even if the human later approves', async () => {
+    const answer = deferred<boolean>();
+    const ask = vi.fn(() => answer.promise);
+    const results: unknown[] = [];
+    const { reg } = registry(
+      async function* (o) {
+        results.push(await callCanUse(o, 'WebFetch', { url: 'u' }, 'tu1'));
+      },
+      makeCfg({ onRisky: 'ask' }),
+      ask,
+    );
+    const id = reg.start('web', 'go');
+    await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    expect(reg.status(id).status).toBe('blocked');
+    expect(reg.stop(id).status).toBe('stopped');
+    answer.resolve(true);
+    await settled(reg, id);
+    expect(results[0]).toMatchObject({ behavior: 'deny' });
+    expect(reg.status(id)).toMatchObject({ status: 'stopped', reason: 'stopped by caller' });
+    expect(auditEvents().find((e) => e.kind === 'tool')).toMatchObject({ decision: 'deny' });
   });
 
   it('a result after stop does not overwrite stopped', async () => {
