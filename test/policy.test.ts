@@ -220,8 +220,8 @@ describe('fix round 2', () => {
   it('R17: per-segment hard denies on unquoted words', () => {
     for (const c of ["rm '-rf' x", 'rm -r"" x', 'rm --recur x', '/bin/rm -rf x', 'git push', 'sudo ls', 'ls && curl x'])
       expect(bash(c), c).toBe('deny');
-    expect(bash('r\\m -rf x')).toBe('risky');
-    expect(bash('git commit -m "rm -r old dir"')).toBe('allow');
+    expect(bash('r\\m -rf x')).toBe('deny');
+    expect(bash('git commit -m "rm -r old dir"')).toBe('deny');
   });
   it('still allowed', () => {
     for (const c of [
@@ -233,5 +233,25 @@ describe('fix round 2', () => {
     expect(d('Glob', { pattern: '{..,x}/*' })).toBe('risky');
     expect(d('Glob', { pattern: '~/x' })).toBe('risky');
     expect(d('Grep', { pattern: 'x', glob: '{..,x}' })).toBe('risky');
+  });
+});
+
+describe('fix round 3', () => {
+  const d = (t: string, i: Record<string, unknown>) => decide(t, i, ctx).behavior;
+  it('R20: lenient deny pass', () => {
+    for (const c of [
+      'rm -r ~', 'rm -R *', 'rm -Rf ~', 'rm -r "$HOME"', 'rm --recursive $HOME',
+      'env curl x', 'X=1 curl x', 'xargs curl', 'command sudo ls', 'nohup ssh h', 'env rm -rf /',
+      'npm test && env git push', 'CURL x', 'Sudo ls', '/bin/rm -rf x', "rm '-rf' x", 'rm -r"" x',
+      'rm --recur x', 'echo $(curl x)', '(sudo ls)',
+    ]) expect(bash(c), c).toBe('deny');
+    for (const c of ['npm test -- --run src/a.test.ts', 'git add src/a.ts', 'git commit -m "msg: fix, update"', 'npm test && git status'])
+      expect(bash(c), c).toBe('allow');
+  });
+  it('R21: glob braces with leading / or ~', () => {
+    expect(d('Glob', { pattern: '{/etc/*,x}' })).toBe('risky');
+    expect(d('Glob', { pattern: 'x/{,/etc}' })).toBe('risky');
+    expect(d('Glob', { pattern: '{a,~}' })).toBe('risky');
+    expect(d('Glob', { pattern: '{a,b}/*.ts' })).toBe('allow');
   });
 });

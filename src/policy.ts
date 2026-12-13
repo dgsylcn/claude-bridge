@@ -13,9 +13,6 @@ const PATH_FIELDS = ['file_path', 'path', 'notebook_path'] as const;
 const PROTECTED_SEGMENTS = new Set(['.git', '.claude', '.husky', '.vscode', '.idea']);
 const DANGEROUS_FLAGS = new Set(['-exec', '--exec', '--config', '--script-shell', '--basetemp', '--rootdir', '--prefix']);
 const DENY_COMMANDS = new Set(['sudo', 'curl', 'wget', 'ssh', 'scp']);
-// Fallback only when a command cannot be tokenized safely: still deny the obvious.
-const HARD_DENY_RAW =
-  /\bsudo\b|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bgit\s+push\b|\bcurl\b|\bwget\b|\bssh\b|\bscp\b/;
 
 // ---------- path resolution ----------
 
@@ -127,15 +124,21 @@ function tokenize(cmd: string): string[][] | null {
 
 // ---------- Bash: checks on words ----------
 
-function isRecursiveRm(words: string[]): boolean {
-  return words.slice(1).some((w) => (/^-[^-]/.test(w) && /[rR]/.test(w)) || w.startsWith('--rec'));
-}
-
-function hardDenyReason(words: string[]): string | null {
-  const cmd = path.basename(words[0] ?? '');
-  if (DENY_COMMANDS.has(cmd)) return `denied command: ${cmd}`;
-  if (cmd === 'rm' && isRecursiveRm(words)) return 'recursive rm';
-  if (cmd === 'git' && words.slice(1).find((w) => !w.startsWith('-')) === 'push') return 'git push';
+/** Lenient deny pass on the raw command: quotes/backslashes stripped, split on shell punctuation, so wrappers (env, xargs, ...) cannot hide a denied command. */
+function lenientDenyReason(command: string): string | null {
+  const words = command
+    .replace(/['"\\]/g, '')
+    .split(/[\s;&|()$`{}<>]+/)
+    .filter(Boolean)
+    .map((w) => path.basename(w).toLowerCase());
+  const denied = words.find((w) => DENY_COMMANDS.has(w));
+  if (denied) return `denied command: ${denied}`;
+  const git = words.indexOf('git');
+  if (git >= 0 && words.slice(git + 1).includes('push')) return 'git push';
+  const rm = words.indexOf('rm');
+  if (rm >= 0 && words.slice(rm + 1).some((w) => (/^-[^-]/.test(w) && w.includes('r')) || w.startsWith('--rec'))) {
+    return 'recursive rm';
+  }
   return null;
 }
 
@@ -154,15 +157,10 @@ function matchesAllowlist(words: string[], allowed: string[]): boolean {
 }
 
 function decideBash(command: string, ctx: PolicyCtx): Decision {
+  const why = lenientDenyReason(command);
+  if (why) return { behavior: 'deny', reason: `Bash hard-deny: ${why}` };
   const segments = tokenize(command);
-  if (segments === null) {
-    if (HARD_DENY_RAW.test(command)) return { behavior: 'deny', reason: 'Bash command matches hard-deny pattern' };
-    return { behavior: 'risky', reason: 'Bash command uses characters outside the safe grammar' };
-  }
-  for (const words of segments) {
-    const why = hardDenyReason(words);
-    if (why) return { behavior: 'deny', reason: `Bash hard-deny: ${why}` };
-  }
+  if (segments === null) return { behavior: 'risky', reason: 'Bash command uses characters outside the safe grammar' };
   if (segments.length === 0) return { behavior: 'risky', reason: 'empty Bash command' };
   for (const words of segments) {
     const shown = words.join(' ');
@@ -175,7 +173,7 @@ function decideBash(command: string, ctx: PolicyCtx): Decision {
 // ---------- tool handlers ----------
 
 function globEscapes(v: string): boolean {
-  return v.includes('..') || v.startsWith('/') || v.startsWith('~') || path.isAbsolute(v);
+  return v.includes('..') || /(^|[{,])[/~]/.test(v) || path.isAbsolute(v);
 }
 
 function decideReadOnly(tool: string, input: Record<string, unknown>, ctx: PolicyCtx): Decision {
