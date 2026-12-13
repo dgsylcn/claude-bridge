@@ -11,7 +11,20 @@ const READ_ONLY_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'TodoWrite']);
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'] as const;
 const PROTECTED_SEGMENTS = new Set(['.git', '.claude', '.husky', '.vscode', '.idea']);
-const DANGEROUS_FLAGS = new Set(['-exec', '--exec', '--config', '--script-shell', '--basetemp', '--rootdir', '--prefix']);
+const DANGEROUS_FLAGS = new Set([
+  '-exec',
+  '--exec',
+  '-toolexec',
+  '--config',
+  '--script-shell',
+  '--node-options',
+  '--userconfig',
+  '--basetemp',
+  '--rootdir',
+  '--prefix',
+]);
+/** Go's "this package and everything below it" pattern; contains '..' but stays inside cwd. */
+const GO_RECURSIVE_PATTERN = './...';
 const DENY_COMMANDS = new Set(['sudo', 'curl', 'wget', 'ssh', 'scp']);
 
 // ---------- path resolution ----------
@@ -143,6 +156,7 @@ function lenientDenyReason(command: string): string | null {
 }
 
 function riskyWord(w: string): boolean {
+  if (w === GO_RECURSIVE_PATTERN) return false;
   if (w.includes('..') || w.includes('--output')) return true;
   if (/(^|[=:,@])[/~]/.test(w) || /^-[A-Za-z]+[/~]/.test(w)) return true;
   const flag = w.startsWith('-') ? w.split('=')[0]! : '';

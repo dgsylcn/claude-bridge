@@ -25,7 +25,6 @@ export const DEFAULT_ALLOWED_BASH: string[] = [
   'npm run test',
   'npm run build',
   'npm run lint',
-  'npx tsc',
   'pytest',
   'go test',
   'cargo test',
@@ -40,10 +39,12 @@ export const DEFAULT_ALLOWED_BASH: string[] = [
 
 const SESSION_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
-const sessionSchema = z.object({
-  sessionId: z.uuid(),
-  cwd: z.string().min(1),
-});
+const sessionSchema = z
+  .object({
+    sessionId: z.uuid(),
+    cwd: z.string().min(1),
+  })
+  .strict();
 
 const limitsSchema = z
   .object({
@@ -51,15 +52,19 @@ const limitsSchema = z
     maxMinutes: z.number().positive().default(20),
     maxCostUsd: z.number().positive().default(2),
   })
+  .strict()
   .default({ maxTurns: 30, maxMinutes: 20, maxCostUsd: 2 });
 
-const configSchema = z.object({
-  sessions: z.record(z.string().regex(SESSION_NAME, 'invalid session name'), sessionSchema),
-  allowedBash: z.array(z.string().min(1)).default(DEFAULT_ALLOWED_BASH),
-  disallowedTools: z.array(z.string().min(1)).default([]),
-  limits: limitsSchema,
-  onRisky: z.enum(['deny', 'ask']).default('deny'),
-});
+// strict: an unknown key (a typo, or a setting this bridge does not support) is an error, not silently ignored.
+const configSchema = z
+  .object({
+    sessions: z.record(z.string().regex(SESSION_NAME, 'invalid session name'), sessionSchema),
+    allowedBash: z.array(z.string().min(1)).default(DEFAULT_ALLOWED_BASH),
+    disallowedTools: z.array(z.string().min(1)).default([]),
+    limits: limitsSchema,
+    onRisky: z.enum(['deny', 'ask']).default('deny'),
+  })
+  .strict();
 
 export function configPath(): string {
   return (
@@ -82,9 +87,15 @@ function checkPermissions(p: string, what: string): void {
   }
 }
 
-export function loadConfig(p: string = configPath()): BridgeConfig {
-  checkPermissions(p, 'config file');
-  checkPermissions(path.dirname(p), 'config directory');
+export function loadConfig(
+  p: string = configPath(),
+  opts: { platform?: NodeJS.Platform } = {},
+): BridgeConfig {
+  // POSIX mode bits mean nothing on Windows; there the file relies on the user profile's ACLs.
+  if ((opts.platform ?? process.platform) !== 'win32') {
+    checkPermissions(p, 'config file');
+    checkPermissions(path.dirname(p), 'config directory');
+  }
 
   let raw: unknown;
   try {
@@ -102,7 +113,14 @@ export function loadConfig(p: string = configPath()): BridgeConfig {
   }
 
   const sessions: Record<string, SessionCfg> = {};
+  const seenIds = new Map<string, string>();
   for (const [name, s] of Object.entries(parsed.data.sessions)) {
+    const id = s.sessionId.toLowerCase();
+    const other = seenIds.get(id);
+    if (other !== undefined) {
+      throw new ConfigError(`sessions "${other}" and "${name}" use the same sessionId`);
+    }
+    seenIds.set(id, name);
     if (!path.isAbsolute(s.cwd)) {
       throw new ConfigError(`session "${name}": cwd must be an absolute path`);
     }

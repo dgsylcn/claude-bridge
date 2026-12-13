@@ -94,6 +94,31 @@ describe('loadConfig', () => {
     expect(() => loadConfig(file)).toThrow(ConfigError);
   });
 
+  it('rejects unknown top-level keys (e.g. allowedTools, typo allowed_bash)', () => {
+    expect(() => loadConfig(write({ ...web(), allowedTools: ['Bash'] }))).toThrow(ConfigError);
+    expect(() => loadConfig(write({ ...web(), allowed_bash: ['npm test'] }))).toThrow(/allowed_bash/);
+  });
+
+  it('rejects unknown session keys', () => {
+    expect(() => loadConfig(write(web({ permissionMode: 'bypassPermissions' })))).toThrow(ConfigError);
+  });
+
+  it('rejects unknown limits keys', () => {
+    expect(() => loadConfig(write({ ...web(), limits: { maxCost: 0.5 } }))).toThrow(ConfigError);
+  });
+
+  it('rejects two sessions with the same sessionId', () => {
+    const cfg = { sessions: { web: { sessionId: UUID, cwd }, api: { sessionId: UUID.toUpperCase(), cwd } } };
+    expect(() => loadConfig(write(cfg))).toThrow(ConfigError);
+    expect(() => loadConfig(write(cfg))).toThrow(/sessionId/);
+  });
+
+  it('skips the permission check on win32 only', () => {
+    expect(loadConfig(write(web(), 0o620, 0o770), { platform: 'win32' }).sessions.web.sessionId).toBe(UUID);
+    expect(() => loadConfig(write(web(), 0o620), { platform: 'linux' })).toThrow(/permissions/);
+    expect(() => loadConfig(write(web(), 0o600, 0o770), { platform: 'linux' })).toThrow(/permissions/);
+  });
+
   it('example config parses', () => {
     const example = JSON.parse(
       fs.readFileSync(path.join(__dirname, '..', 'config.example.json'), 'utf8'),

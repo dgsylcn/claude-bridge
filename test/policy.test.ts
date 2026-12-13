@@ -255,3 +255,26 @@ describe('fix round 3', () => {
     expect(d('Glob', { pattern: '{a,b}/*.ts' })).toBe('allow');
   });
 });
+
+describe('final fix wave', () => {
+  it('F3: -toolexec, --node-options, --userconfig are risky (exact or = form)', () => {
+    for (const c of [
+      'go test "-toolexec=sh -c x" .',
+      'go test -toolexec x .',
+      'npm test "--node-options=--import=x"',
+      'npm test --node-options x',
+      'npm test --userconfig=x',
+      'npm test --userconfig x',
+    ]) expect(bash(c), c).toBe('risky');
+  });
+  it('F4: npx tsc is not allowlisted by default', () => {
+    expect(DEFAULT_ALLOWED_BASH).not.toContain('npx tsc');
+    expect(bash('npx tsc')).toBe('risky');
+  });
+  it('F12: the Go idiom ./... is allowed; ../... stays risky', () => {
+    expect(bash('go test ./...')).toBe('allow');
+    expect(bash('go test -run TestX ./...')).toBe('allow');
+    for (const c of ['go test ../...', 'go test ./.../..', 'go test ./....', 'go test x/./...'])
+      expect(bash(c), c).toBe('risky');
+  });
+});
