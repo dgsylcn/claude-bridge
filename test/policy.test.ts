@@ -194,3 +194,44 @@ describe('fix round 1', () => {
     expect(d('Grep', { pattern: '/etc', glob: '*.ts' })).toBe('allow');
   });
 });
+
+describe('fix round 2', () => {
+  const d = (t: string, i: Record<string, unknown>) => decide(t, i, ctx).behavior;
+  it('R18: protected check on resolved real path, case-insensitive', () => {
+    fs.symlinkSync(cwd, path.join(root, 'alias'));
+    fs.symlinkSync('.', path.join(cwd, 'self'));
+    expect(d('Write', { file_path: path.join(root, 'alias/.git/hooks/pre-commit') })).toBe('deny');
+    expect(d('Write', { file_path: 'self/.git/hooks/pre-commit' })).toBe('deny');
+    expect(d('Write', { file_path: '.GIT/hooks/pre-commit' })).toBe('deny');
+    expect(d('Write', { file_path: '.Claude/settings.json' })).toBe('deny');
+    expect(d('Write', { file_path: 'sub/.git/config' })).toBe('deny');
+    expect(d('Write', { file_path: 'src/.gitignore' })).toBe('allow');
+    expect(d('Write', { file_path: 'sub/.mcp.json' })).toBe('allow');
+    expect(d('Write', { file_path: '.MCP.json' })).toBe('deny');
+  });
+  it('R15/R16: quoting and expansion probes are risky', () => {
+    for (const c of [
+      'ls ".."/', "ls .''./.''./etc", 'ls .\\./.\\./etc', 'ls ${HOME}', 'ls {/etc,src}',
+      'ls {..,src}', "ls $'\\057etc'", 'git commit -F/etc/passwd', 'git commit -F../secret',
+      'pytest -o cache_dir=/tmp/x', 'ls "unterminated', 'ls *', 'ls ~', 'ls a#b', 'ls "a$b"', 'ls "a!b"',
+      'ls (x)', 'ls x\\y', 'ls a,/etc', 'ls a@/etc', 'ls "a`b`"',
+    ]) expect(bash(c), c).toBe('risky');
+  });
+  it('R17: per-segment hard denies on unquoted words', () => {
+    for (const c of ["rm '-rf' x", 'rm -r"" x', 'rm --recur x', '/bin/rm -rf x', 'git push', 'sudo ls', 'ls && curl x'])
+      expect(bash(c), c).toBe('deny');
+    expect(bash('r\\m -rf x')).toBe('risky');
+    expect(bash('git commit -m "rm -r old dir"')).toBe('allow');
+  });
+  it('still allowed', () => {
+    for (const c of [
+      'npm test -- --run src/a.test.ts', 'git add src/a.ts', 'git commit -m "msg: fix, update"',
+      'npm test && git status', "git commit -m 'it is fine'",
+    ]) expect(bash(c), c).toBe('allow');
+  });
+  it('R19: glob with .. anywhere or ~', () => {
+    expect(d('Glob', { pattern: '{..,x}/*' })).toBe('risky');
+    expect(d('Glob', { pattern: '~/x' })).toBe('risky');
+    expect(d('Grep', { pattern: 'x', glob: '{..,x}' })).toBe('risky');
+  });
+});

@@ -10,45 +10,56 @@ export type PolicyCtx = { cwd: string /* realpath */; allowedBash: string[] };
 const READ_ONLY_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'TodoWrite']);
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'] as const;
-
-const HARD_DENY =
-  /\bsudo\b|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bgit\s+push\b|\bcurl\b|\bwget\b|\bssh\b|\bscp\b/;
-const RECURSIVE_RM = /\brm\b[^;&|\n]*\s(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(\s|$)/;
-const PROTECTED_TOP = new Set(['.git', '.claude', '.vscode', '.idea', '.husky']);
+const PROTECTED_SEGMENTS = new Set(['.git', '.claude', '.husky', '.vscode', '.idea']);
 const DANGEROUS_FLAGS = new Set(['-exec', '--exec', '--config', '--script-shell', '--basetemp', '--rootdir', '--prefix']);
-const RISKY_META = /\$\(|`|>|<\(|\|\s*(sh|bash|zsh)\b/;
+const DENY_COMMANDS = new Set(['sudo', 'curl', 'wget', 'ssh', 'scp']);
+// Fallback only when a command cannot be tokenized safely: still deny the obvious.
+const HARD_DENY_RAW =
+  /\bsudo\b|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\bgit\s+push\b|\bcurl\b|\bwget\b|\bssh\b|\bscp\b/;
 
-/**
- * True iff `p` (resolved against `cwd`) lands inside `cwd` after following symlinks.
- * For paths that do not exist yet, the nearest existing ancestor is realpath'd and the
- * remainder re-appended. A dangling symlink on the way is treated as outside (fail closed).
- */
-export function isInside(cwd: string, p: string): boolean {
-  const abs = path.resolve(cwd, p);
-  let existing = abs;
+// ---------- path resolution ----------
+
+/** Real path of `p` (resolved against cwd): nearest existing ancestor realpath'd, remainder re-appended. null = unresolvable (fail closed). */
+function resolveReal(cwd: string, p: string): string | null {
+  let existing = path.resolve(cwd, p);
   const rest: string[] = [];
   for (;;) {
     try {
       fs.lstatSync(existing);
       break;
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' && (e as NodeJS.ErrnoException).code !== 'ENOTDIR') {
-        return false;
-      }
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
       const parent = path.dirname(existing);
-      if (parent === existing) return false;
+      if (parent === existing) return null;
       rest.unshift(path.basename(existing));
       existing = parent;
     }
   }
-  let real: string;
   try {
-    real = fs.realpathSync(existing); // fails on a dangling symlink => fail closed
+    return path.join(fs.realpathSync(existing), ...rest); // fails on dangling symlink
   } catch {
-    return false;
+    return null;
   }
-  const full = path.join(real, ...rest);
-  return full === cwd || full.startsWith(cwd + path.sep);
+}
+
+function within(cwd: string, real: string): boolean {
+  return real === cwd || real.startsWith(cwd + path.sep);
+}
+
+export function isInside(cwd: string, p: string): boolean {
+  const real = resolveReal(cwd, p);
+  return real !== null && within(cwd, real);
+}
+
+function isProtectedReal(cwd: string, real: string): boolean {
+  const rel = path.relative(cwd, real).toLowerCase();
+  const segs = rel.split(path.sep);
+  return segs.some((s) => PROTECTED_SEGMENTS.has(s)) || rel === '.mcp.json';
+}
+
+function hasDotDot(p: string): boolean {
+  return p.split(/[\\/]/).includes('..');
 }
 
 function pathFields(input: Record<string, unknown>): string[] {
@@ -62,79 +73,138 @@ function pathFields(input: Record<string, unknown>): string[] {
   return out;
 }
 
-function hasDotDot(p: string): boolean {
-  return p.split(/[\\/]/).includes('..') || p.split(path.sep).includes('..');
+function stringField(input: Record<string, unknown>, f: string): string | undefined {
+  const v = input[f];
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string') throw new Error(`non-string ${f}`);
+  return v;
 }
 
-function isProtectedPath(cwd: string, p: string): boolean {
-  const rel = path.relative(cwd, path.resolve(cwd, p));
-  const first = rel.split(path.sep)[0] ?? '';
-  return PROTECTED_TOP.has(first) || rel === '.mcp.json';
-}
+// ---------- Bash: tokenizer ----------
 
-function riskyValue(v: string): boolean {
-  return v.startsWith('/') || v.startsWith('~') || hasDotDot(v);
-}
+const PLAIN_CHAR = /[A-Za-z0-9_\-./=:,@+%]/;
 
-function riskyArgument(seg: string): boolean {
-  for (const raw of seg.split(/\s+/)) {
-    const tok = raw.replace(/^['"]+|['"]+$/g, '');
-    if (DANGEROUS_FLAGS.has(tok)) return true;
-    const eq = tok.startsWith('-') ? tok.indexOf('=') : -1;
-    if (eq > 0) {
-      if (DANGEROUS_FLAGS.has(tok.slice(0, eq))) return true;
-      if (riskyValue(tok.slice(eq + 1).replace(/^['"]+|['"]+$/g, ''))) return true;
-    } else if (riskyValue(tok)) return true;
+/** Split into segments of unquoted words; null if anything outside the safe grammar appears. */
+function tokenize(cmd: string): string[][] | null {
+  const segments: string[][] = [];
+  let words: string[] = [];
+  let cur = '';
+  let inWord = false;
+  const endWord = () => {
+    if (inWord) words.push(cur);
+    cur = '';
+    inWord = false;
+  };
+  const endSegment = () => {
+    endWord();
+    if (words.length > 0) segments.push(words);
+    words = [];
+  };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i]!;
+    if (c === "'" || c === '"') {
+      const end = cmd.indexOf(c, i + 1);
+      if (end < 0) return null;
+      const body = cmd.slice(i + 1, end);
+      if (c === '"' && /[$`\\!]/.test(body)) return null;
+      cur += body;
+      inWord = true;
+      i = end;
+    } else if (PLAIN_CHAR.test(c)) {
+      cur += c;
+      inWord = true;
+    } else if (c === ' ' || c === '\t') {
+      endWord();
+    } else if (c === ';' || c === '&' || c === '|' || c === '\n') {
+      endSegment();
+    } else {
+      return null;
+    }
   }
-  return false;
+  endSegment();
+  return segments;
+}
+
+// ---------- Bash: checks on words ----------
+
+function isRecursiveRm(words: string[]): boolean {
+  return words.slice(1).some((w) => (/^-[^-]/.test(w) && /[rR]/.test(w)) || w.startsWith('--rec'));
+}
+
+function hardDenyReason(words: string[]): string | null {
+  const cmd = path.basename(words[0] ?? '');
+  if (DENY_COMMANDS.has(cmd)) return `denied command: ${cmd}`;
+  if (cmd === 'rm' && isRecursiveRm(words)) return 'recursive rm';
+  if (cmd === 'git' && words.slice(1).find((w) => !w.startsWith('-')) === 'push') return 'git push';
+  return null;
+}
+
+function riskyWord(w: string): boolean {
+  if (w.includes('..') || w.includes('--output')) return true;
+  if (/(^|[=:,@])[/~]/.test(w) || /^-[A-Za-z]+[/~]/.test(w)) return true;
+  const flag = w.startsWith('-') ? w.split('=')[0]! : '';
+  return DANGEROUS_FLAGS.has(flag);
+}
+
+function matchesAllowlist(words: string[], allowed: string[]): boolean {
+  return allowed.some((prefix) => {
+    const pw = prefix.split(/\s+/).filter(Boolean);
+    return pw.length > 0 && pw.every((p, i) => words[i] === p);
+  });
 }
 
 function decideBash(command: string, ctx: PolicyCtx): Decision {
-  if (HARD_DENY.test(command) || RECURSIVE_RM.test(command)) return { behavior: 'deny', reason: 'Bash command matches hard-deny pattern' };
-  if (RISKY_META.test(command)) {
-    return { behavior: 'risky', reason: 'Bash command uses substitution, redirection or pipe-to-shell' };
+  const segments = tokenize(command);
+  if (segments === null) {
+    if (HARD_DENY_RAW.test(command)) return { behavior: 'deny', reason: 'Bash command matches hard-deny pattern' };
+    return { behavior: 'risky', reason: 'Bash command uses characters outside the safe grammar' };
   }
-  const segments = command
-    .split(/[;&|\n]/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  for (const words of segments) {
+    const why = hardDenyReason(words);
+    if (why) return { behavior: 'deny', reason: `Bash hard-deny: ${why}` };
+  }
   if (segments.length === 0) return { behavior: 'risky', reason: 'empty Bash command' };
-  for (const seg of segments) {
-    if (seg.includes('--output')) return { behavior: 'risky', reason: `segment uses --output: ${seg}` };
-    const ok = ctx.allowedBash.some((prefix) => seg === prefix || seg.startsWith(prefix + ' '));
-    if (!ok) return { behavior: 'risky', reason: `Bash segment not allowlisted: ${seg}` };
-    if (riskyArgument(seg)) return { behavior: 'risky', reason: `Bash segment has risky argument: ${seg}` };
+  for (const words of segments) {
+    const shown = words.join(' ');
+    if (!matchesAllowlist(words, ctx.allowedBash)) return { behavior: 'risky', reason: `Bash segment not allowlisted: ${shown}` };
+    if (words.some(riskyWord)) return { behavior: 'risky', reason: `Bash segment has risky argument: ${shown}` };
+  }
+  return { behavior: 'allow' };
+}
+
+// ---------- tool handlers ----------
+
+function globEscapes(v: string): boolean {
+  return v.includes('..') || v.startsWith('/') || v.startsWith('~') || path.isAbsolute(v);
+}
+
+function decideReadOnly(tool: string, input: Record<string, unknown>, ctx: PolicyCtx): Decision {
+  const globField = tool === 'Glob' ? 'pattern' : tool === 'Grep' ? 'glob' : null;
+  const glob = globField ? stringField(input, globField) : undefined;
+  if (glob !== undefined && globEscapes(glob)) return { behavior: 'risky', reason: `${tool} ${globField} escapes cwd: ${glob}` };
+  for (const p of pathFields(input)) {
+    if (hasDotDot(p)) return { behavior: 'risky', reason: `${tool} path has '..': ${p}` };
+    if (!isInside(ctx.cwd, p)) return { behavior: 'risky', reason: `${tool} outside cwd: ${p}` };
+  }
+  return { behavior: 'allow' };
+}
+
+function decideWrite(tool: string, input: Record<string, unknown>, ctx: PolicyCtx): Decision {
+  const paths = pathFields(input);
+  if (paths.length === 0) return { behavior: 'deny', reason: `${tool} without a path` };
+  for (const p of paths) {
+    if (hasDotDot(p)) return { behavior: 'deny', reason: `${tool} path has '..': ${p}` };
+    const real = resolveReal(ctx.cwd, p);
+    if (real === null || !within(ctx.cwd, real)) return { behavior: 'deny', reason: `${tool} outside cwd: ${p}` };
+    if (isProtectedReal(ctx.cwd, real)) return { behavior: 'deny', reason: `${tool} on protected path: ${p}` };
   }
   return { behavior: 'allow' };
 }
 
 export function decide(tool: string, input: Record<string, unknown>, ctx: PolicyCtx): Decision {
   try {
-    if (READ_ONLY_TOOLS.has(tool)) {
-      for (const f of tool === 'Glob' ? ['pattern'] : tool === 'Grep' ? ['glob'] : []) {
-        const v = input[f];
-        if (v === undefined) continue;
-        if (typeof v !== 'string') throw new Error(`non-string ${f}`);
-        if (v.startsWith('/') || path.isAbsolute(v) || hasDotDot(v)) {
-          return { behavior: 'risky', reason: `${tool} ${f} escapes cwd: ${v}` };
-        }
-      }
-      for (const p of pathFields(input)) {
-        if (hasDotDot(p)) return { behavior: 'risky', reason: `${tool} path has '..': ${p}` };
-        if (!isInside(ctx.cwd, p)) return { behavior: 'risky', reason: `${tool} outside cwd: ${p}` };
-      }
-      return { behavior: 'allow' };
-    }
-    if (WRITE_TOOLS.has(tool)) {
-      const paths = pathFields(input);
-      if (paths.length === 0) return { behavior: 'deny', reason: `${tool} without a path` };
-      for (const p of paths) {
-        if (hasDotDot(p)) return { behavior: 'deny', reason: `${tool} path has '..': ${p}` };
-        if (!isInside(ctx.cwd, p)) return { behavior: 'deny', reason: `${tool} outside cwd: ${p}` };
-        if (isProtectedPath(ctx.cwd, p)) return { behavior: 'deny', reason: `${tool} on protected path: ${p}` };
-      }
-      return { behavior: 'allow' };
-    }
+    if (READ_ONLY_TOOLS.has(tool)) return decideReadOnly(tool, input, ctx);
+    if (WRITE_TOOLS.has(tool)) return decideWrite(tool, input, ctx);
     if (tool === 'Bash') {
       const command = input['command'];
       if (typeof command !== 'string') return { behavior: 'deny', reason: 'Bash command is not a string' };
