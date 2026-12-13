@@ -140,3 +140,57 @@ describe('other tools', () => {
     expect(decide('Task', {}, ctx).behavior).toBe('risky');
   });
 });
+
+describe('fix round 1', () => {
+  const d = (t: string, i: Record<string, unknown>) => decide(t, i, ctx).behavior;
+  it('R9: .. segments (symlink + .. escape)', () => {
+    expect(d('Write', { file_path: 'link/../x' })).toBe('deny');
+    expect(d('Write', { file_path: cwd + '/link/../x' })).toBe('deny');
+    expect(d('Read', { file_path: 'link/../etc-file' })).toBe('risky');
+    expect(d('Write', { file_path: 'src/../src/a.ts' })).toBe('deny');
+    expect(d('LS', { path: '..' })).toBe('risky');
+  });
+  it('R10: auto-executing config paths denied for writes', () => {
+    expect(d('Write', { file_path: '.git/hooks/pre-commit' })).toBe('deny');
+    expect(d('Edit', { file_path: '.claude/settings.json' })).toBe('deny');
+    expect(d('Write', { file_path: cwd + '/.vscode/tasks.json' })).toBe('deny');
+    expect(d('Write', { file_path: '.husky/pre-commit' })).toBe('deny');
+    expect(d('Write', { file_path: '.idea/x.xml' })).toBe('deny');
+    expect(d('Write', { file_path: '.mcp.json' })).toBe('deny');
+    expect(d('Write', { file_path: '.github/workflows/x.yml' })).toBe('allow');
+    expect(d('Write', { file_path: 'src/.gitignore' })).toBe('allow');
+    expect(d('Read', { file_path: '.git/config' })).toBe('allow');
+  });
+  it('R11: risky arguments in allowlisted segments', () => {
+    for (const c of [
+      'npx tsc --outDir /tmp/evil',
+      'go test -o /tmp/evilbin',
+      'go test -exec /tmp/evil ./...',
+      'cargo test --config x',
+      'cargo test --config=x',
+      'npm test --script-shell=./evil.sh',
+      'pytest --basetemp=out',
+      'pytest --rootdir=x',
+      'npm test --prefix x',
+      'git diff --no-index /etc/passwd /dev/null',
+      'git commit -F ../x',
+      'ls ../',
+      'ls ~/x',
+      'ls "/etc"',
+      'ls --color=/etc',
+    ]) expect(bash(c), c).toBe('risky');
+    for (const c of ['npm test -- --run src/a.test.ts', 'git add src/a.ts', 'git commit -m "msg"'])
+      expect(bash(c), c).toBe('allow');
+  });
+  it('R13: recursive rm denied in any form', () => {
+    for (const c of ['rm -Rf /', 'rm -r -f /', 'rm --recursive --force x', 'rm -rf x', 'rm -fr x', 'rm x -r'])
+      expect(bash(c), c).toBe('deny');
+  });
+  it('R14: Glob pattern / Grep glob', () => {
+    expect(d('Glob', { pattern: '/etc/**' })).toBe('risky');
+    expect(d('Grep', { pattern: 'x', glob: '../../**' })).toBe('risky');
+    expect(d('Glob', { pattern: '../x' })).toBe('risky');
+    expect(d('Glob', { pattern: 'src/**/*.ts' })).toBe('allow');
+    expect(d('Grep', { pattern: '/etc', glob: '*.ts' })).toBe('allow');
+  });
+});
