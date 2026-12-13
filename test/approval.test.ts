@@ -1,4 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, it, expect, vi } from 'vitest';
 import { askHuman, ASK_TIMEOUT_MS, type Runner } from '../src/approval.js';
 
 type Call = { cmd: string; args: string[]; timeoutMs: number; env?: Record<string, string> };
@@ -99,8 +102,38 @@ describe('askHuman', () => {
     expect(body.length).toBe(1000);
   });
 
-  it('never throws on a real missing binary (default runner)', async () => {
-    // linux default runner with zenity absent or no display must resolve false
-    expect(await askHuman('x', { platform: 'linux', timeoutMs: 500 })).toBe(false);
+  it('default runner never throws when the dialog binary is missing (PATH has no zenity)', async () => {
+    // PATH points at an empty dir, so no real dialog can be spawned.
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'approval-empty-path-'));
+    vi.stubEnv('PATH', empty);
+    try {
+      expect(await askHuman('x', { platform: 'linux', timeoutMs: 500 })).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
+  });
+
+  it('linux zenity defaults to Deny (--default-cancel)', async () => {
+    const { run, calls } = fake({ code: 0 });
+    await askHuman('x', { platform: 'linux', run });
+    expect(calls[0].args).toContain('--default-cancel');
+    expect(calls[0].args.indexOf('--default-cancel')).toBeLessThan(calls[0].args.indexOf('--text'));
+  });
+
+  it('win32 MessageBox defaults to No', async () => {
+    const { run, calls } = fake({ code: 0, stdout: 'No' });
+    await askHuman('x', { platform: 'win32', run });
+    const script = calls[0].args[calls[0].args.indexOf('-Command') + 1];
+    expect(script).toContain("Show($env:CLAUDE_BRIDGE_MSG,'claude-bridge','YesNo','Question','No')");
+  });
+
+  it('strips zero-width and bidi control characters', async () => {
+    const { run, calls } = fake({ code: 0 });
+    const invisible = ['\u200b', '\u200c', '\u200d', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+      '\u2066', '\u2067', '\u2068', '\u2069', '\ufeff'];
+    await askHuman(`rm${invisible.join('')} -rf\u202eexe.txt`, { platform: 'linux', run });
+    const text = calls[0].args[calls[0].args.length - 1];
+    expect(text).toBe('Claude Code (via Antigravity) wants to:\n\nrm -rfexe.txt');
   });
 });

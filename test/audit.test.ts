@@ -43,6 +43,18 @@ describe('AuditLog', () => {
     expect(fs.statSync(path.join(dir, 'audit.jsonl')).mode & 0o777).toBe(0o600);
   });
 
+  it('tightens a pre-existing 0755 dir to 0700 and 0644 file to 0600', () => {
+    fs.mkdirSync(dir, { mode: 0o755 });
+    fs.chmodSync(dir, 0o755);
+    const file = path.join(dir, 'audit.jsonl');
+    fs.writeFileSync(file, '');
+    fs.chmodSync(file, 0o644);
+    const log = new AuditLog(dir);
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    log.write({ kind: 'task_start', taskId: 't1', session: 'web', prompt: 'hi' });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
   it('truncates huge tool input', () => {
     const log = new AuditLog(dir);
     log.write({

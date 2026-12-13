@@ -42,6 +42,7 @@ export class AuditLog {
 
   constructor(dir: string = defaultDir()) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700); // mkdir's mode does not apply to an existing dir
     this.file = path.join(dir, 'audit.jsonl');
   }
 
@@ -49,5 +50,7 @@ export class AuditLog {
     const event = e.kind === 'tool' ? { ...e, input: capInput(e.input) } : e;
     const line = JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n';
     fs.appendFileSync(this.file, line, { mode: 0o600 });
+    // appendFile's mode only applies when it creates the file; tighten a pre-existing one.
+    if ((fs.statSync(this.file).mode & 0o777) !== 0o600) fs.chmodSync(this.file, 0o600);
   }
 }

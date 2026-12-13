@@ -14,7 +14,7 @@ const MAX_SUMMARY_CHARS = 1000;
 
 const WIN_SCRIPT =
   'Add-Type -AssemblyName PresentationFramework; ' +
-  "$r = [System.Windows.MessageBox]::Show($env:CLAUDE_BRIDGE_MSG,'claude-bridge','YesNo'); " +
+  "$r = [System.Windows.MessageBox]::Show($env:CLAUDE_BRIDGE_MSG,'claude-bridge','YesNo','Question','No'); " +
   'Write-Output $r';
 
 const MAC_SCRIPT = [
@@ -39,9 +39,12 @@ const defaultRun: Runner = (cmd, args, timeoutMs, env) =>
     );
   });
 
+// C0/C1 controls except \n, plus zero-width and bidi controls that can disguise what the dialog shows.
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
 function sanitize(summary: string): string {
-  // eslint-disable-next-line no-control-regex
-  const cleaned = String(summary).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, '');
+  const cleaned = String(summary).replace(UNSAFE_CHARS, '');
   return HEADER + Array.from(cleaned).slice(0, MAX_SUMMARY_CHARS).join('');
 }
 
@@ -64,7 +67,7 @@ export async function askHuman(
     if (platform === 'linux') {
       const r = await run(
         'zenity',
-        ['--question', '--no-markup', '--title', 'claude-bridge', '--ok-label', 'Allow', '--cancel-label', 'Deny', '--text', text],
+        ['--question', '--no-markup', '--default-cancel', '--title', 'claude-bridge', '--ok-label', 'Allow', '--cancel-label', 'Deny', '--text', text],
         timeoutMs,
       );
       return !r.timedOut && r.code === 0;
