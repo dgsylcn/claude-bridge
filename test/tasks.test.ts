@@ -70,6 +70,25 @@ async function callHook(o: Options, tool: string, input: unknown, id: string) {
   );
 }
 
+async function callSkillShell(o: Options, command: string) {
+  const cb = o.hooks!.PreSkillShellCommand![0]!.hooks[0]!;
+  return cb(
+    {
+      hook_event_name: 'PreSkillShellCommand',
+      tool_name: 'Bash',
+      tool_input: { command },
+      tool_use_id: 'skill-1',
+      command_name: 'ship',
+      invoked_by: 'claude',
+      session_id: SESSION_ID,
+      transcript_path: '/dev/null',
+      cwd,
+    } as never,
+    'skill-1',
+    { signal: signal() },
+  );
+}
+
 async function callCanUse(o: Options, tool: string, input: Record<string, unknown>, id: string) {
   return o.canUseTool!(tool, input, { signal: signal(), toolUseID: id } as never);
 }
@@ -153,6 +172,20 @@ describe('TaskRegistry.start validation', () => {
     expect(matcher.onFailure).toBe('block');
     expect(matcher.timeout).toBe(150);
     expect(matcher.hooks).toHaveLength(1);
+    expect((options.settings as { disableSkillShellExecution?: boolean }).disableSkillShellExecution).toBe(true);
+    expect(options.strictMcpConfig).toBe(true);
+    const skill = options.hooks!.PreSkillShellCommand![0]!;
+    expect(skill.onFailure).toBe('block');
+    expect(skill.timeout).toBe(150);
+    expect(skill.hooks).toHaveLength(1);
+  });
+
+  it('slash-command prompt throws', () => {
+    const { reg, q } = registry(async function* () {});
+    expect(() => reg.start('web', '/ship')).toThrow(BridgeError);
+    expect(() => reg.start('web', '  \n /review now')).toThrow(/slash commands are not allowed/);
+    expect(q.calls).toHaveLength(0);
+    expect(fs.existsSync(lockPath())).toBe(false);
   });
 
   it('unknown session throws', () => {
@@ -618,6 +651,65 @@ describe('gate', () => {
     const id = reg.start('web', 'go');
     await settled(reg, id);
     expect(results[0]).toMatchObject({ behavior: 'deny' });
+  });
+
+  it('skill shell hook denies git push origin HEAD and audits it', async () => {
+    const results: unknown[] = [];
+    const { reg } = registry(async function* (o) {
+      results.push(await callSkillShell(o, 'git push origin HEAD'));
+      results.push(await callSkillShell(o, 'npm test'));
+      yield success(0);
+    });
+    const id = reg.start('web', 'go');
+    await settled(reg, id);
+    expect(results[0]).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreSkillShellCommand',
+        permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringMatching(/git push/),
+      },
+    });
+    expect(results[1]).toMatchObject({
+      hookSpecificOutput: { hookEventName: 'PreSkillShellCommand', permissionDecision: 'allow' },
+    });
+    const tools = auditEvents().filter((e) => e.kind === 'tool');
+    expect(tools[0]).toMatchObject({ taskId: id, tool: 'SkillShell', decision: 'deny', reason: expect.stringMatching(/git push/) });
+    expect(JSON.parse(tools[0]!.input as string)).toEqual({ command: 'git push origin HEAD' });
+    expect(tools[1]).toMatchObject({ tool: 'SkillShell', decision: 'allow' });
+  });
+
+  it('skill shell hook with malformed input is denied', async () => {
+    const results: unknown[] = [];
+    const { reg } = registry(async function* (o) {
+      const cb = o.hooks!.PreSkillShellCommand![0]!.hooks[0]!;
+      results.push(await cb({ hook_event_name: 'PreSkillShellCommand', tool_name: 'Bash' } as never, undefined, { signal: signal() }));
+      results.push(await cb(null as never, undefined, { signal: signal() }));
+      yield success(0);
+    });
+    const id = reg.start('web', 'go');
+    await settled(reg, id);
+    expect(results).toHaveLength(2);
+    for (const r of results) {
+      expect(r).toMatchObject({ hookSpecificOutput: { hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny' } });
+    }
+  });
+
+  it('same tool-use id with the same input in a different key order reuses the verdict', async () => {
+    const results: unknown[] = [];
+    const { reg, ask } = registry(
+      async function* (o) {
+        results.push(await callHook(o, 'WebFetch', { url: 'u', prompt: 'p', opts: { a: 1, b: 2 } }, 'same'));
+        results.push(await callCanUse(o, 'WebFetch', { opts: { b: 2, a: 1 }, prompt: 'p', url: 'u' }, 'same'));
+        yield success(0);
+      },
+      makeCfg({ onRisky: 'ask' }),
+      vi.fn(async () => true),
+    );
+    const id = reg.start('web', 'go');
+    await settled(reg, id);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(results[1]).toMatchObject({ behavior: 'allow' });
+    expect(auditEvents().filter((e) => e.kind === 'tool')).toHaveLength(1);
   });
 
   it('non-object tool input is denied', async () => {

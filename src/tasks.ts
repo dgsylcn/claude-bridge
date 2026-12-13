@@ -93,6 +93,19 @@ function safeJson(v: unknown): string {
   }
 }
 
+/** JSON with object keys sorted at every level, so equal inputs compare equal regardless of key order. */
+function stableJson(v: unknown): string {
+  try {
+    return String(
+      JSON.stringify(v, (_k, val: unknown) =>
+        isRecord(val) ? Object.fromEntries(Object.keys(val).sort().map((k) => [k, val[k]])) : val,
+      ),
+    );
+  } catch {
+    return String(v);
+  }
+}
+
 /** Input as stored in the transcript: the original value, or its JSON cut to MAX_TRANSCRIPT_INPUT_CHARS. */
 function transcriptInput(input: unknown): unknown {
   const json = safeJson(input);
@@ -147,6 +160,8 @@ export class TaskRegistry {
     if (!Object.hasOwn(this.cfg.sessions, session)) throw new BridgeError(`unknown session: ${session}`);
     const sess = this.cfg.sessions[session]!;
     if (typeof prompt !== 'string' || prompt.trim() === '') throw new BridgeError('prompt must not be empty');
+    // A leading "/" would run a slash command (custom commands can embed shell and tool grants).
+    if (prompt.trimStart().startsWith('/')) throw new BridgeError('slash commands are not allowed');
     const bytes = Buffer.byteLength(prompt, 'utf8');
     if (bytes > MAX_PROMPT_BYTES) {
       throw new BridgeError(`prompt too long: ${bytes} bytes (max ${MAX_PROMPT_BYTES})`);
@@ -299,17 +314,43 @@ export class TaskRegistry {
         },
       };
     };
+    // Skill / slash-command inline shell is disabled via settings; this hook is the fallback gate if it ever runs.
+    const skillShellGate: HookCallback = async (input) => {
+      let v: Verdict;
+      try {
+        const h = input as { tool_input?: unknown };
+        const command = isRecord(h.tool_input) ? h.tool_input.command : undefined;
+        v =
+          typeof command === 'string'
+            ? await this.evaluate(task, 'SkillShell', { command }, () => this.decideFor(task, 'Bash', { command }))
+            : { allow: false, reason: 'missing skill shell command' };
+      } catch (e) {
+        v = { allow: false, reason: `gate error: ${errMsg(e)}` };
+      }
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreSkillShellCommand',
+          permissionDecision: v.allow ? 'allow' : 'deny',
+          permissionDecisionReason: v.reason,
+        },
+      };
+    };
     return {
       resume: task.sess.sessionId,
       cwd: task.sess.cwd,
       permissionMode: 'default',
       settingSources: ['project'],
+      settings: { disableSkillShellExecution: true },
+      strictMcpConfig: true,
       disallowedTools: [...this.cfg.disallowedTools],
       maxTurns: this.cfg.limits.maxTurns,
       maxBudgetUsd: this.cfg.limits.maxCostUsd,
       abortController: task.abort,
       canUseTool,
-      hooks: { PreToolUse: [{ hooks: [hookGate], timeout: HOOK_TIMEOUT_S, onFailure: 'block' }] },
+      hooks: {
+        PreToolUse: [{ hooks: [hookGate], timeout: HOOK_TIMEOUT_S, onFailure: 'block' }],
+        PreSkillShellCommand: [{ hooks: [skillShellGate], timeout: HOOK_TIMEOUT_S, onFailure: 'block' }],
+      },
     };
   }
 
@@ -319,7 +360,7 @@ export class TaskRegistry {
    */
   private gate(task: Task, tool: string, input: unknown, toolUseId: string | undefined): Promise<Verdict> {
     if (toolUseId === undefined) return this.evaluate(task, tool, input, () => this.decideFor(task, tool, input));
-    const inputJson = safeJson(input);
+    const inputJson = stableJson(input);
     const cached = task.verdicts.get(toolUseId);
     if (cached) {
       if (cached.tool === tool && cached.inputJson === inputJson) return cached.verdict;
