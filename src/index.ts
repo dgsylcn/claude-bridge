@@ -22,7 +22,13 @@ async function main(): Promise<void> {
     throw e;
   }
   const reg = new TaskRegistry(cfg, new AuditLog());
-  await buildServer(reg).connect(new StdioServerTransport());
+  const transport = new StdioServerTransport();
+  // Client gone (transport closed or stdin ended): stop every task rather than let it run unattended.
+  const disconnected = () => reg.stopAll('client disconnected');
+  transport.onclose = disconnected; // connect() chains its own handler after this one
+  process.stdin.once('end', disconnected);
+  process.stdin.once('close', disconnected);
+  await buildServer(reg).connect(transport);
 }
 
 main().catch((e) => {

@@ -775,6 +775,56 @@ describe('stopping', () => {
     expect(reg.status(id).status).toBe('stopped');
   });
 
+  it('stopAll halts every running and blocked task with the reason; finished tasks keep their status', async () => {
+    const api = path.join(root, 'api');
+    const cli = path.join(root, 'cli');
+    fs.mkdirSync(api);
+    fs.mkdirSync(cli);
+    const cfg = makeCfg({
+      onRisky: 'ask',
+      sessions: {
+        web: { sessionId: SESSION_ID, cwd },
+        api: { sessionId: '21111111-2222-4333-8444-555555555555', cwd: api },
+        cli: { sessionId: '31111111-2222-4333-8444-555555555555', cwd: cli },
+      },
+    });
+    const answer = deferred<boolean>();
+    const ask = vi.fn(() => answer.promise);
+    const results: unknown[] = [];
+    const { reg } = registry(
+      async function* (o) {
+        if (o.cwd === cli) {
+          yield success(0);
+          return;
+        }
+        if (o.cwd === api) results.push(await callCanUse(o, 'WebFetch', { url: 'u' }, 'tu1'));
+        await waitForAbort(o);
+        throw new Error('aborted');
+      },
+      cfg,
+      ask,
+    );
+    const done = reg.start('cli', 'go');
+    await vi.waitFor(() => expect(reg.status(done).status).toBe('done'));
+    const running = reg.start('web', 'go');
+    const blocked = reg.start('api', 'go');
+    await vi.waitFor(() => expect(reg.status(blocked).status).toBe('blocked'));
+    expect(reg.status(running).status).toBe('running');
+
+    reg.stopAll('client disconnected');
+
+    expect(reg.status(running)).toMatchObject({ status: 'stopped', reason: 'client disconnected' });
+    expect(reg.status(blocked)).toMatchObject({ status: 'stopped', reason: 'client disconnected' });
+    expect(reg.status(done).status).toBe('done');
+    answer.resolve(true);
+    await vi.waitFor(() => {
+      for (const s of ['web', 'api', 'cli']) expect(fs.existsSync(lockPath(s))).toBe(false);
+      expect(results[0]).toMatchObject({ behavior: 'deny' });
+    });
+    const ends = auditEvents().filter((e) => e.kind === 'task_end' && e.reason === 'client disconnected');
+    expect(ends.map((e) => e.taskId).sort()).toEqual([running, blocked].sort());
+  });
+
   it('time limit ⇒ stopped, reason "time limit"', async () => {
     vi.useFakeTimers();
     const { reg } = registry(

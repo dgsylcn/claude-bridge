@@ -223,6 +223,13 @@ export class TaskRegistry {
     return this.status(taskId);
   }
 
+  /** Halt every task that is still running or blocked (e.g. when the MCP client goes away). */
+  stopAll(reason: string): void {
+    for (const t of this.tasks.values()) {
+      if (!isFinished(t.status)) this.halt(t, reason);
+    }
+  }
+
   // ---------- internals ----------
 
   private get(taskId: string): Task {
