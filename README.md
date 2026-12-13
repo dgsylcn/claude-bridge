@@ -9,8 +9,8 @@ Antigravity can only name a session from your list and send it plain task text. 
 ## Requirements
 
 - Node.js 20 or newer.
-- Claude Code installed and logged in on the same machine. The bridge drives it through the Claude Agent SDK.
-- macOS or Linux. Windows has approval-dialog code but is untested, and the config permission check relies on POSIX file modes, which Windows does not report faithfully, so the bridge may refuse to start there.
+- Claude Code installed and logged in normally on the same machine. The bridge drives it through the Claude Agent SDK. Your user-level Claude Code settings (`~/.claude/settings.json`: model, env, `apiKeyHelper`, ...) are not loaded, so login must work without them.
+- macOS, Linux or Windows. On Windows the config permission check is skipped (POSIX file modes mean nothing there); the config relies on your user profile's permissions instead.
 
 ## Install
 
@@ -42,7 +42,7 @@ chmod 600 ~/.config/claude-bridge/config.json
       "cwd": "/absolute/path/to/your/project"
     }
   },
-  "allowedBash": ["npm test", "npm run test", "npm run build", "npm run lint", "npx tsc",
+  "allowedBash": ["npm test", "npm run test", "npm run build", "npm run lint",
                   "pytest", "go test", "cargo test",
                   "git status", "git diff", "git log", "git add", "git commit", "ls", "pwd"],
   "disallowedTools": [],
@@ -53,13 +53,13 @@ chmod 600 ~/.config/claude-bridge/config.json
 
 | Field | Meaning |
 | --- | --- |
-| `sessions` | Name (lowercase letters, digits, `-`, max 64 chars) to `{ sessionId, cwd }`. `sessionId` must be a UUID. `cwd` must be an existing absolute directory; it is stored as its real path (symlinks resolved). |
+| `sessions` | Name (lowercase letters, digits, `-`, max 64 chars) to `{ sessionId, cwd }`. `sessionId` must be a UUID, and two names may not share one. `cwd` must be an existing absolute directory; it is stored as its real path (symlinks resolved). |
 | `allowedBash` | Command prefixes Claude Code may run. A command matches if its words start with the prefix words (`"git status"` matches `git status -s`). Default is the list above. |
 | `disallowedTools` | Tool names passed to Claude Code as disallowed. Default empty. |
 | `limits` | `maxTurns` (30), `maxMinutes` (20), `maxCostUsd` (2). All optional. |
 | `onRisky` | `"deny"` (default) or `"ask"`. See "Approval dialogs". |
 
-The bridge refuses to start if the config file or its directory is group/other-writable, or if the config is invalid. Environment overrides: `CLAUDE_BRIDGE_CONFIG` (config path), `CLAUDE_BRIDGE_STATE_DIR` (audit log and lock files).
+The bridge refuses to start if the config file or its directory is group/other-writable (not checked on Windows), or if the config is invalid. Unknown keys are invalid too, so a typo such as `allowed_bash` stops the bridge instead of being ignored. Environment overrides: `CLAUDE_BRIDGE_CONFIG` (config path), `CLAUDE_BRIDGE_STATE_DIR` (audit log and lock files).
 
 ## Connect Antigravity
 
@@ -82,10 +82,12 @@ Restart or refresh MCP servers in Antigravity. Config errors are printed to stde
 | Tool | What it does |
 | --- | --- |
 | `list_sessions` | Configured session names and their folders. |
-| `send_task` | `session`, `prompt` (up to 32 KB of text). Starts a task and returns a `task_id` immediately. One task per session at a time (lock file); a second call is refused with "session busy". |
+| `send_task` | `session`, `prompt` (up to 32 KB of text). Starts a task and returns a `task_id` immediately. One task per session at a time (lock file); a second call is refused with "session busy". A prompt that starts with `/` (a slash command) is refused. |
 | `get_status` | `running`, `blocked` (waiting on an approval dialog), `done`, `failed` or `stopped`, with a reason, turns, elapsed time, last action and `costUsd`. |
 | `get_transcript` | Assistant text, tool calls with the gate's decision, tool results, final result. Pass the returned `next` as `since` to get only new entries. Transcripts are held in memory and are gone when the bridge exits. |
 | `stop` | Asks the task to stop. The session may stay busy for a short while until Claude Code has shut down. |
+
+Closing Antigravity (the MCP client disconnecting) stops every running task.
 
 ## What Claude Code may do
 
@@ -100,11 +102,13 @@ Every tool call gets one of three outcomes: **allow**, **deny** (always refused)
 | Writes inside a `.git`, `.claude`, `.husky`, `.vscode` or `.idea` folder (any depth, case-insensitive), or the root `.mcp.json` | Deny |
 | Bash, when every part of the command (split on `;` `&` `\|` and newlines) starts with an `allowedBash` prefix and uses only plain characters (letters, digits, `_ - . / = : , @ + %`, spaces, and quoted text) | Allow |
 | Bash with `$`, `~`, `*`, `?`, braces, parentheses, redirects, backticks, backslashes or other special characters, a part that is not on the allowlist, or an unclosed quote | Risky |
-| Bash arguments that are absolute paths (`/etc/x`, also after `=`), start with `~`, contain `..` or `--output`, or use `-exec`, `--exec`, `--config`, `--script-shell`, `--basetemp`, `--rootdir`, `--prefix` | Risky |
+| Bash arguments that are absolute paths (`/etc/x`, also after `=`), start with `~`, contain `..` (except Go's `./...`) or `--output`, or use `-exec`, `--exec`, `-toolexec`, `--config`, `--script-shell`, `--node-options`, `--userconfig`, `--basetemp`, `--rootdir`, `--prefix` | Risky |
 | Bash mentioning `sudo`, `curl`, `wget`, `ssh`, `scp`, `git push`, or a recursive `rm`, anywhere in the command, even inside a quoted commit message | Deny |
 | Any other tool: web access, MCP tools, sub-agents, and so on | Risky |
 
 If the gate itself fails, the call is denied and the task continues.
+
+The bridge's policy decides every tool call; your own Claude Code permission rules may not apply on top of it.
 
 ## Approval dialogs
 
@@ -114,26 +118,28 @@ With `"onRisky": "ask"`, a risky call opens a native dialog on your machine show
 - Linux: `zenity` (must be installed).
 - Windows: PowerShell message box.
 
-Allow runs the call; anything else denies it. Closing the dialog, no dialog tool being available, an error, or no answer within 120 seconds all count as deny.
+Deny is the default button. Allow runs the call; anything else denies it. Closing the dialog, no dialog tool being available, an error, or no answer within 120 seconds all count as deny.
 
 ## Limits & cost
 
 - `maxTurns`: when reached, the task ends as `stopped` ("turn limit").
 - `maxMinutes`: wall-clock limit; the task ends as `stopped` ("time limit").
-- `maxCostUsd`: enforced per task by Claude Code's own budget; the task ends as `stopped` ("cost limit"). The `costUsd` in `get_status` is the session's cumulative estimate reported by Claude Code, so on a resumed session it includes earlier work and can exceed the per-task limit.
+- `maxCostUsd`: a per-task budget checked by Claude Code as the task runs (one expensive turn can overshoot); the task ends as `stopped` ("cost limit"). The `costUsd` in `get_status` is the session's cumulative estimate reported by Claude Code, so on a resumed session it includes earlier work and can exceed the per-task limit.
 
 A lock left by a crashed bridge is reclaimed automatically once its process is gone or it is older than `maxMinutes` + 5 minutes.
 
 ## Audit log
 
-`~/.local/state/claude-bridge/audit.jsonl` (or under `CLAUDE_BRIDGE_STATE_DIR`), one JSON object per line, mode 600 in a mode 700 directory. It records each task start (with the **full prompt**), each tool call with its input (cut at 8 KB) and the allow/deny decision and reason, and each task end with status, turns and cost. Tool inputs can include file contents Claude Code wrote, so treat the log as sensitive.
+`~/.local/state/claude-bridge/audit.jsonl` (or under `CLAUDE_BRIDGE_STATE_DIR`), one JSON object per line. The file and directory modes are set to 600/700 (also when they already exist). It records each task start (with the **full prompt**), each tool call with its input (cut at 8 KB) and the allow/deny decision and reason, and each task end with status, turns and cost. Tool inputs can include file contents Claude Code wrote, so treat the log as sensitive.
 
 ## Security notes
 
 - **Do not have the same session open in a terminal while it is bridged.** Two writers on one session will conflict.
-- **The bridge only governs what flows through it.** Antigravity's own agent can run terminal commands as you, with no gate from this project. Set Antigravity's terminal command execution to require review.
-- **Allowing tests means running project code.** Commands like `npm test` or `pytest` execute code in the project, which Claude Code may have just edited. That is inherent; drop them from `allowedBash` if you do not accept it.
-- **`ls` can list directories outside the project** (for example through a symlink inside it). It shows names only, not file contents. Remove `ls` from `allowedBash` if that matters.
+- **The bridge only governs what flows through it.** Antigravity's own agent can run terminal commands as you and edit files directly, with no gate from this project. That includes the bridge config, Antigravity's MCP config and the environment overrides above. Set Antigravity's terminal command execution and file edits to require review.
+- **Test, build and commit commands can run anything you can.** With test/build commands allowed (`npm test`, `npm run build`, `pytest`, `go test`, `cargo test`) and `git commit` (runs git hooks), Claude Code can make those commands run anything you can — e.g. by editing `package.json` scripts or test files. The deny list then guards against mistakes, not against a hostile or prompt-injected task. Remove those commands from `allowedBash` if you need a hard boundary.
+- **The project's own Claude Code setup still applies.** The project's `.claude` settings, hooks and `CLAUDE.md` still load and run as you; the bridge only stops them being written through it. Project MCP servers (`.mcp.json`) are not loaded (strict MCP config). Slash commands are refused and skill inline shell is disabled.
+- **Prompts can read what you can.** `@path` mentions in a prompt may attach files, so treat prompts from Antigravity as able to read anything you can.
+- **`ls` can list directories outside the project** (for example through a symlink inside it). It gives directory listings (names and metadata), not file contents. Remove `ls` from `allowedBash` if that matters.
 - No MCP tool can approve an action or change the config. Only you can, by editing the file or answering the dialog. The config is user-only: keep it writable by you alone.
 - Claude Code runs with the default permission mode, never bypass mode, and the bridge opens no network port.
 
