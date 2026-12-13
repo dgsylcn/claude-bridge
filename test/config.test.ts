@@ -93,4 +93,19 @@ describe('loadConfig', () => {
     fs.chmodSync(file, 0o600);
     expect(() => loadConfig(file)).toThrow(ConfigError);
   });
+
+  it('example config parses', () => {
+    const example = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'config.example.json'), 'utf8'),
+    );
+    example.sessions['my-project'].cwd = fs.realpathSync(cwd);
+    const cfg = loadConfig(write(example));
+    expect(cfg.sessions['my-project']).toEqual({
+      sessionId: '00000000-0000-4000-8000-000000000000',
+      cwd: fs.realpathSync(cwd),
+    });
+    expect(cfg.allowedBash).toEqual(DEFAULT_ALLOWED_BASH);
+    expect(cfg.limits).toEqual({ maxTurns: 30, maxMinutes: 20, maxCostUsd: 2 });
+    expect(cfg.onRisky).toBe('deny');
+  });
 });
