@@ -20,6 +20,7 @@ const DANGEROUS_FLAG_NAMES = [
   'script-shell',
   'node-options',
   'userconfig',
+  'globalconfig',
   'basetemp',
   'rootdir',
   'prefix',
@@ -167,7 +168,7 @@ function riskyWord(w: string): boolean {
 function isDangerousFlag(word: string): boolean {
   if (!word.startsWith('-')) return false;
   const head = word.split('=')[0]!;
-  if (head === '-C' || head === '-c') return true;
+  if (/^--?[Cc]$/.test(head)) return true;
   const name = head.replace(/^-+/, '').toLowerCase();
   if (DANGEROUS_FLAG_NAMES.includes(name)) return true;
   return name.length >= 3 && DANGEROUS_FLAG_NAMES.some((d) => d.startsWith(name));

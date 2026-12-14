@@ -336,3 +336,17 @@ describe('single-dash abbreviations and shorthands', () => {
     ]) expect(bash(c), c).toBe('allow');
   });
 });
+
+describe('--C/--c and globalconfig', () => {
+  it('are risky', () => {
+    for (const c of [
+      'go test --C=dir ./...',
+      'npm test --C sub',
+      'npm test --globalconfig=./g.npmrc',
+    ]) expect(bash(c), c).toBe('risky');
+  });
+  it('go -cover stays allowed', () => {
+    for (const c of ['go test -cover ./...', 'go test -count=1 -cover -race ./...'])
+      expect(bash(c), c).toBe('allow');
+  });
+});
