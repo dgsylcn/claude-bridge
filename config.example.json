@@ -1,0 +1,31 @@
+{
+  "sessions": {
+    "my-project": {
+      "sessionId": "00000000-0000-4000-8000-000000000000",
+      "cwd": "/absolute/path/to/your/project"
+    }
+  },
+  "allowedBash": [
+    "npm test",
+    "npm run test",
+    "npm run build",
+    "npm run lint",
+    "pytest",
+    "go test",
+    "cargo test",
+    "git status",
+    "git diff",
+    "git log",
+    "git add",
+    "git commit",
+    "ls",
+    "pwd"
+  ],
+  "disallowedTools": [],
+  "limits": {
+    "maxTurns": 30,
+    "maxMinutes": 20,
+    "maxCostUsd": 2
+  },
+  "onRisky": "deny"
+}
