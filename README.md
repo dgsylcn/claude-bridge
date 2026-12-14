@@ -6,12 +6,12 @@ A local MCP server (stdio only, no network listener) that lets the Antigravity I
 
 Antigravity can only name a session from your list and send it plain task text. It cannot pick folders, change settings, or approve actions.
 
-> **Status: early, not yet tested end to end.** The test suite (135 tests) and type-check pass, but the bridge has not yet been run against a real Claude Code + Antigravity setup, and the macOS/Windows approval dialogs have only been tested with stand-ins. The permission gate is best-effort (see "Security notes"). Do not rely on it as your only safeguard.
+> **Status: early.** A basic round trip works: on macOS, Antigravity sent a task through the bridge, Claude Code resumed the configured session and answered, and Antigravity read the result back. That test used no tools, so the permission gate and the macOS/Windows approval dialogs have not yet been tried against real Claude Code tool calls (the dialogs have only been tested with stand-ins). The test suite (135 tests) and type-check pass. The permission gate is best-effort (see "Security notes"). Do not rely on it as your only safeguard.
 
 ## Requirements
 
 - Node.js 20 or newer.
-- Claude Code installed and logged in normally on the same machine. The bridge drives it through the Claude Agent SDK. Your user-level Claude Code settings (`~/.claude/settings.json`: model, env, `apiKeyHelper`, ...) are not loaded, so login must work without them.
+- Claude Code installed and logged in normally on the same machine. The bridge drives it through the Claude Agent SDK. Your user-level Claude Code settings (`~/.claude/settings.json`: model, env, `apiKeyHelper`, ...) are not loaded, so login must work without them. If tasks come back with "Not logged in", run `claude auth login` once.
 - macOS, Linux or Windows. On Windows the config permission check is skipped (POSIX file modes mean nothing there); the config relies on your user profile's permissions instead.
 
 ## Install
@@ -65,13 +65,13 @@ The bridge refuses to start if the config file or its directory is group/other-w
 
 ## Connect Antigravity
 
-Open Antigravity's MCP settings and edit the raw config (typically a file named `mcp_config.json`; the location varies by version). Add:
+Open Antigravity's MCP settings and edit the raw config (typically a file named `mcp_config.json`; the location varies by version, e.g. `~/.gemini/config/mcp_config.json` on macOS). Add:
 
 ```json
 { "mcpServers": { "claude-bridge": { "command": "claude-bridge" } } }
 ```
 
-If `claude-bridge` is not on the PATH Antigravity sees, point at the build directly:
+If `claude-bridge` is not on the PATH Antigravity sees, point at the build directly. Apps started from the macOS Dock usually do not see Homebrew's `/opt/homebrew/bin`, so use the full path to `node` there (`which node` shows it):
 
 ```json
 { "mcpServers": { "claude-bridge": { "command": "node", "args": ["/abs/path/to/claude-bridge/dist/index.js"] } } }
