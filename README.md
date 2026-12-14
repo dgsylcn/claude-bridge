@@ -102,7 +102,7 @@ Every tool call gets one of three outcomes: **allow**, **deny** (always refused)
 | Writes inside a `.git`, `.claude`, `.husky`, `.vscode` or `.idea` folder (any depth, case-insensitive), or the root `.mcp.json` | Deny |
 | Bash, when every part of the command (split on `;` `&` `\|` and newlines) starts with an `allowedBash` prefix and uses only plain characters (letters, digits, `_ - . / = : , @ + %`, spaces, and quoted text) | Allow |
 | Bash with `$`, `~`, `*`, `?`, braces, parentheses, redirects, backticks, backslashes or other special characters, a part that is not on the allowlist, or an unclosed quote | Risky |
-| Bash arguments that are absolute paths (`/etc/x`, also after `=`), start with `~`, contain `..` (except Go's `./...`) or `--output`, or use the flags `exec`, `toolexec`, `config`, `script-shell`, `node-options`, `userconfig`, `basetemp`, `rootdir`, `prefix` in any spelling (single or double dash, any case, or an abbreviation of 3+ letters) | Risky |
+| Bash arguments that are absolute paths (`/etc/x`, also after `=`), start with `~`, contain `..` (except Go's `./...`) or `--output`, or use the flags `exec`, `toolexec`, `config`, `config-file`, `script-shell`, `node-options`, `userconfig`, `basetemp`, `rootdir`, `prefix` with any number of dashes, in any case, or abbreviated to 3+ letters, plus the shorthands `-C` and `-c` | Risky |
 | Bash mentioning `sudo`, `curl`, `wget`, `ssh`, `scp`, `git push`, or a recursive `rm`, anywhere in the command, even inside a quoted commit message | Deny |
 | Any other tool: web access, MCP tools, sub-agents, and so on | Risky |
 

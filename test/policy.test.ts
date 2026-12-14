@@ -306,3 +306,33 @@ describe('dangerous flags in any spelling', () => {
     ]) expect(bash(c), c).toBe('allow');
   });
 });
+
+describe('single-dash abbreviations and shorthands', () => {
+  it('are risky', () => {
+    for (const c of [
+      'npm test -node-opt=--require=./pre.cjs',
+      'npm run test -node-opt=x',
+      'npm test -userconf=x',
+      'npm test -script-sh=./sh.sh',
+      'npm test -C sub',
+      'npm test -C=sub',
+      'go test -C dir ./...',
+      'pytest -c x.ini',
+      'pytest --config-file=x.ini',
+      'pytest --config-f=x.ini',
+    ]) expect(bash(c), c).toBe('risky');
+  });
+  it('ordinary flags stay allowed', () => {
+    for (const c of [
+      'npm test -- --run src/a.test.ts',
+      'npm test -- --reporter=verbose',
+      'git log --oneline',
+      'go test -run=TestX ./...',
+      'go test -v ./...',
+      'go test -count=1 -cover -race ./...',
+      'pytest -k name',
+      'pytest -vvv -ra',
+      'git log -p -n5',
+    ]) expect(bash(c), c).toBe('allow');
+  });
+});

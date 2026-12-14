@@ -16,6 +16,7 @@ const DANGEROUS_FLAG_NAMES = [
   'exec',
   'toolexec',
   'config',
+  'config-file',
   'script-shell',
   'node-options',
   'userconfig',
@@ -162,12 +163,14 @@ function riskyWord(w: string): boolean {
   return isDangerousFlag(w);
 }
 
-/** Any dash count, any case, `=value` ignored; `--abbrev` of 3+ letters matches by prefix (npm). */
+/** Any dash count, any case, `=value` ignored; abbreviations of 3+ letters match by prefix (npm); `-C`/`-c` shorthands. */
 function isDangerousFlag(word: string): boolean {
   if (!word.startsWith('-')) return false;
-  const name = word.split('=')[0]!.replace(/^-+/, '').toLowerCase();
+  const head = word.split('=')[0]!;
+  if (head === '-C' || head === '-c') return true;
+  const name = head.replace(/^-+/, '').toLowerCase();
   if (DANGEROUS_FLAG_NAMES.includes(name)) return true;
-  return word.startsWith('--') && name.length >= 3 && DANGEROUS_FLAG_NAMES.some((d) => d.startsWith(name));
+  return name.length >= 3 && DANGEROUS_FLAG_NAMES.some((d) => d.startsWith(name));
 }
 
 function matchesAllowlist(words: string[], allowed: string[]): boolean {
