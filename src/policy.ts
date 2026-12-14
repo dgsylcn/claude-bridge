@@ -11,18 +11,18 @@ const READ_ONLY_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'TodoWrite']);
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'] as const;
 const PROTECTED_SEGMENTS = new Set(['.git', '.claude', '.husky', '.vscode', '.idea']);
-const DANGEROUS_FLAGS = new Set([
-  '-exec',
-  '--exec',
-  '-toolexec',
-  '--config',
-  '--script-shell',
-  '--node-options',
-  '--userconfig',
-  '--basetemp',
-  '--rootdir',
-  '--prefix',
-]);
+/** Dashless names of flags that load config, run helper programs or relocate state. */
+const DANGEROUS_FLAG_NAMES = [
+  'exec',
+  'toolexec',
+  'config',
+  'script-shell',
+  'node-options',
+  'userconfig',
+  'basetemp',
+  'rootdir',
+  'prefix',
+];
 /** Go's "this package and everything below it" pattern; contains '..' but stays inside cwd. */
 const GO_RECURSIVE_PATTERN = './...';
 const DENY_COMMANDS = new Set(['sudo', 'curl', 'wget', 'ssh', 'scp']);
@@ -159,8 +159,15 @@ function riskyWord(w: string): boolean {
   if (w === GO_RECURSIVE_PATTERN) return false;
   if (w.includes('..') || w.includes('--output')) return true;
   if (/(^|[=:,@])[/~]/.test(w) || /^-[A-Za-z]+[/~]/.test(w)) return true;
-  const flag = w.startsWith('-') ? w.split('=')[0]! : '';
-  return DANGEROUS_FLAGS.has(flag);
+  return isDangerousFlag(w);
+}
+
+/** Any dash count, any case, `=value` ignored; `--abbrev` of 3+ letters matches by prefix (npm). */
+function isDangerousFlag(word: string): boolean {
+  if (!word.startsWith('-')) return false;
+  const name = word.split('=')[0]!.replace(/^-+/, '').toLowerCase();
+  if (DANGEROUS_FLAG_NAMES.includes(name)) return true;
+  return word.startsWith('--') && name.length >= 3 && DANGEROUS_FLAG_NAMES.some((d) => d.startsWith(name));
 }
 
 function matchesAllowlist(words: string[], allowed: string[]): boolean {

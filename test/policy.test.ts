@@ -278,3 +278,31 @@ describe('final fix wave', () => {
       expect(bash(c), c).toBe('risky');
   });
 });
+
+describe('dangerous flags in any spelling', () => {
+  it('double-dash, case and abbreviation forms are risky', () => {
+    for (const c of [
+      'go test --toolexec=./tx.sh .',
+      'go test --toolexec x .',
+      'go test "--toolexec=sh -c x" .',
+      'go test -toolexec=x .',
+      'go test --exec x',
+      'npm test --node-opt=--require=./pre.cjs',
+      'npm test --userconf=x',
+      'npm test --script-sh=./sh.sh',
+      'npm test --pre=x',
+      'npm test --con=x',
+      'npm test --NODE-OPTIONS=x',
+    ]) expect(bash(c), c).toBe('risky');
+  });
+  it('ordinary flags stay allowed', () => {
+    for (const c of [
+      'npm test -- --run src/a.test.ts',
+      'npm test -- --reporter=verbose',
+      'git log --oneline',
+      'go test -run=TestX ./...',
+      'go test -v ./...',
+      'pytest -k name',
+    ]) expect(bash(c), c).toBe('allow');
+  });
+});
