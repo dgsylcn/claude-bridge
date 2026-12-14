@@ -2,6 +2,7 @@
   "name": "claude-bridge",
   "version": "0.1.0",
   "description": "Local stdio MCP server that lets Antigravity drive allowlisted Claude Code sessions under a strict permission gate",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "claude-bridge": "dist/index.js"

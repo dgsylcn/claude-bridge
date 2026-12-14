@@ -6,6 +6,8 @@ A local MCP server (stdio only, no network listener) that lets the Antigravity I
 
 Antigravity can only name a session from your list and send it plain task text. It cannot pick folders, change settings, or approve actions.
 
+> **Status: early, not yet tested end to end.** The test suite (135 tests) and type-check pass, but the bridge has not yet been run against a real Claude Code + Antigravity setup, and the macOS/Windows approval dialogs have only been tested with stand-ins. The permission gate is best-effort (see "Security notes"). Do not rely on it as your only safeguard.
+
 ## Requirements
 
 - Node.js 20 or newer.
@@ -154,3 +156,7 @@ npm test          # vitest run
 ```
 
 Layout: `src/config.ts` (config), `src/policy.ts` (the gate rules), `src/approval.ts` (dialogs), `src/tasks.ts` (tasks, locks, limits), `src/audit.ts` (log), `src/server.ts` (MCP tools), `src/index.ts` (entry).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
